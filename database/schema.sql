@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS sources (
     about TEXT,
     published_date TEXT,
     -- Finest geographic level the data resolves to (not the download filter).
-    geographic_granularity TEXT CHECK (geographic_granularity IN ('nation', 'state', 'county', 'tract', 'zip', 'point')),
+    geographic_granularity TEXT CHECK (geographic_granularity IN ('nation', 'state', 'county', 'place', 'tract', 'zip', 'point')),
     -- Student view: 'unreviewed' falls back to the legacy web heuristics.
     student_suitability TEXT NOT NULL DEFAULT 'unreviewed'
         CHECK (student_suitability IN ('suitable', 'not_suitable', 'unreviewed')),
@@ -84,11 +84,11 @@ CREATE TABLE IF NOT EXISTS analysis_tags (
 );
 
 -- Places a dataset describes. geoid: 'US' (nation), 2-digit state FIPS, 5-digit county FIPS,
--- 11-digit census tract GEOID, or 5-digit ZCTA (level 'zip').
+-- 7-digit Census place GEOID (a city or town), 11-digit census tract GEOID, or 5-digit ZCTA (level 'zip').
 CREATE TABLE IF NOT EXISTS source_coverage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    level TEXT NOT NULL CHECK (level IN ('nation', 'state', 'county', 'tract', 'zip')),
+    level TEXT NOT NULL CHECK (level IN ('nation', 'state', 'county', 'place', 'tract', 'zip')),
     geoid TEXT NOT NULL,
     UNIQUE (source_id, level, geoid)
 );

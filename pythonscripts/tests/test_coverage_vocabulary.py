@@ -4,6 +4,8 @@ data/reference/geo-vocabulary.json is the state and county list the website's
 /maps page draws (Census cartographic boundary files, 2025). It is written by the
 web repo's `npm run geo:boundaries -- --backend ../backend`; do not edit it by hand.
 data/reference/zcta-county.json lists the ZCTAs and is written by build_zcta_county.py.
+data/reference/place-county.json lists the places (cities and towns) and is written by
+build_place_county.py; until it exists, no source can use place coverage.
 A tract is checked by its county (its first 5 digits).
 """
 
@@ -20,14 +22,17 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES_DIR = ROOT / "data" / "sources"
 VOCABULARY_PATH = ROOT / "data" / "reference" / "geo-vocabulary.json"
 ZCTA_PATH = ROOT / "data" / "reference" / "zcta-county.json"
+PLACE_PATH = ROOT / "data" / "reference" / "place-county.json"
 
 
-def load_vocabulary(path=VOCABULARY_PATH, zcta_path=ZCTA_PATH):
+def load_vocabulary(path=VOCABULARY_PATH, zcta_path=ZCTA_PATH, place_path=PLACE_PATH):
     data = json.loads(path.read_text(encoding="utf-8"))
+    places = json.loads(place_path.read_text(encoding="utf-8"))["places"] if place_path.exists() else {}
     return {
         "states": {s["geoid"] for s in data["states"]},
         "counties": {c["geoid"] for c in data["counties"]},
         "zctas": set(json.loads(zcta_path.read_text(encoding="utf-8"))["zctas"]),
+        "places": set(places),
     }
 
 
@@ -48,6 +53,8 @@ def unknown_coverage(coverage, vocabulary):
             continue
         if level == "zip" and code in vocabulary["zctas"]:
             continue
+        if level == "place" and code in vocabulary.get("places", ()):
+            continue
         unknown.append(f"{level} {code or f'(no {key})'}")
     return unknown
 
@@ -59,8 +66,10 @@ def test_vocabulary_has_states_and_counties():
 
 
 def test_unknown_coverage_is_reported():
-    vocabulary = {"states": {"47"}, "counties": {"47093"}, "zctas": {"37919"}}
+    vocabulary = {"states": {"47"}, "counties": {"47093"}, "zctas": {"37919"}, "places": {"4740000"}}
     coverage = [
+        {"level": "place", "fips": "4740000"},
+        {"level": "place", "fips": "4799999"},
         {"level": "nation"},
         {"level": "state", "fips": "47"},
         {"level": "county", "fips": "47093"},
@@ -74,6 +83,7 @@ def test_unknown_coverage_is_reported():
         {"level": "zip"},
     ]
     assert unknown_coverage(coverage, vocabulary) == [
+        "place 4799999",
         "state 99",
         "county 09001",
         "county (no fips)",

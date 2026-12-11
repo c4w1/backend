@@ -121,10 +121,55 @@ class ImportSourcesTest(unittest.TestCase):
             coverage = conn.execute("SELECT level, geoid FROM source_coverage ORDER BY level").fetchall()
         self.assertEqual(coverage, [("tract", "47093004600"), ("zip", "37801")])
 
+    def test_place_coverage_is_stored(self) -> None:
+        path = self.write("city.yml", """
+            id: knoxville-311
+            title: Knoxville 311
+            geographic_granularity: place
+            coverage:
+              - level: place
+                fips: "4740000"
+        """)
+        with closing(self.run_import(path)) as conn:
+            self.assertEqual(conn.execute("SELECT level, geoid FROM source_coverage").fetchall(), [("place", "4740000")])
+            self.assertEqual(conn.execute("SELECT geographic_granularity FROM sources").fetchone(), ("place",))
+
+    def test_a_place_code_must_have_7_digits(self) -> None:
+        path = self.write("bad.yml", "id: bad\ntitle: B\ncoverage:\n  - level: place\n    fips: '40000'\n")
+        with closing(self.run_import(path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0], 0)
+
+    def test_existing_database_accepts_place_coverage_and_granularity(self) -> None:
+        # A database made before places existed: neither CHECK lists 'place'.
+        old_schema = SCHEMA.read_text(encoding="utf-8").replace("'county', 'place', 'tract'", "'county', 'tract'")
+        self.assertNotIn("'place'", old_schema)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(old_schema)
+            conn.execute(
+                "INSERT INTO sources (id, yml_filename, imported_at) VALUES ('old', 'old.yml', 'then')"
+            )
+            conn.execute("INSERT INTO source_coverage (source_id, level, geoid) VALUES ('old', 'zip', '37919')")
+            conn.commit()
+        path = self.write(
+            "p.yml",
+            "id: p\ntitle: P\ngeographic_granularity: place\ncoverage:\n  - level: place\n    fips: '4740000'\n",
+        )
+        importer.import_files([path], self.db, SCHEMA)
+        importer.import_files([path], self.db, SCHEMA)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(
+                conn.execute("SELECT source_id, level, geoid FROM source_coverage ORDER BY source_id").fetchall(),
+                [("old", "zip", "37919"), ("p", "place", "4740000")],
+            )
+            self.assertEqual(conn.execute("SELECT geographic_granularity FROM sources WHERE id = 'p'").fetchone(), ("place",))
+            indexes = {row[1] for row in conn.execute("PRAGMA index_list(source_coverage)")}
+            self.assertIn("idx_source_coverage_source_id", indexes)
+
     def test_existing_database_accepts_tract_and_zip_coverage(self) -> None:
         old_schema = SCHEMA.read_text(encoding="utf-8").replace(
-            "'state', 'county', 'tract', 'zip')", "'state', 'county')"
+            "'state', 'county', 'place', 'tract', 'zip')", "'state', 'county')"
         )
+        self.assertIn("level IN ('nation', 'state', 'county')", old_schema)
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript(old_schema)
             conn.execute(

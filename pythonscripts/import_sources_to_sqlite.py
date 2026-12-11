@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -52,7 +53,7 @@ ADDED_SOURCE_COLUMNS = {
     "about": "TEXT",
     "published_date": "TEXT",
     "geographic_granularity": "TEXT CHECK (geographic_granularity IN "
-    "('nation', 'state', 'county', 'tract', 'zip', 'point'))",
+    "('nation', 'state', 'county', 'place', 'tract', 'zip', 'point'))",
     "student_suitability": "TEXT NOT NULL DEFAULT 'unreviewed' CHECK (student_suitability IN "
     "('suitable', 'not_suitable', 'unreviewed'))",
     "download_format": "TEXT",
@@ -60,7 +61,7 @@ ADDED_SOURCE_COLUMNS = {
     "download_header_row": "INTEGER CHECK (download_header_row >= 1)",
 }
 
-GRANULARITY_LEVELS = ("nation", "state", "county", "tract", "zip", "point")
+GRANULARITY_LEVELS = ("nation", "state", "county", "place", "tract", "zip", "point")
 STUDENT_SUITABILITY_VALUES = ("suitable", "not_suitable", "unreviewed")
 # download.format: the file download.url returns, as export_previews.py detects it.
 # A zip is written zip/<type of the file inside>.
@@ -70,8 +71,16 @@ DOWNLOAD_FORMATS = (
 )
 # Coverage levels below nation: the YAML key that holds the code, and its length.
 # tract: 11-digit Census tract GEOID (its first 5 digits are the county).
+# place: 7-digit Census place GEOID (2-digit state + 5-digit place: a city, town, village or
+#   census designated place), matched to counties via data/reference/place-county.json.
 # zip: 5-digit ZIP Code Tabulation Area (ZCTA), matched to counties via data/reference/zcta-county.json.
-COVERAGE_CODES = {"state": ("fips", 2), "county": ("fips", 5), "tract": ("fips", 11), "zip": ("zcta", 5)}
+COVERAGE_CODES = {
+    "state": ("fips", 2),
+    "county": ("fips", 5),
+    "place": ("fips", 7),
+    "tract": ("fips", 11),
+    "zip": ("zcta", 5),
+}
 COVERAGE_LEVELS = ("nation", *COVERAGE_CODES)
 
 
@@ -85,48 +94,50 @@ def apply_schema(conn: sqlite3.Connection, schema_path: Path) -> None:
     allow_sub_county_coverage(conn)
 
 
-def allow_tract_granularity(conn: sqlite3.Connection) -> None:
-    """SQLite can't alter a CHECK, so an older database file rebuilds `sources` to accept 'tract'."""
-    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sources'").fetchone()[0]
-    if "'tract'" in sql:
+def _check_list(values: tuple[str, ...]) -> str:
+    return "(" + ", ".join(f"'{v}'" for v in values) + ")"
+
+
+def _rebuild_with_check(conn: sqlite3.Connection, table: str, column: str, values: tuple[str, ...], after: str = "") -> None:
+    """SQLite can't alter a CHECK, so an older database file rebuilds `table` with `column IN (values)`.
+
+    Does nothing when the table already accepts every value.
+    """
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
+    pattern = re.compile(rf"(CHECK\s*\(\s*{column}\s+IN\s*)\(([^)]*)\)")
+    match = pattern.search(sql)
+    if match is None or all(f"'{v}'" in match.group(2) for v in values):
         return
-    rebuilt = sql.replace("CREATE TABLE sources", "CREATE TABLE sources_rebuilt", 1).replace(
-        "'county', 'zip'", "'county', 'tract', 'zip'"
+    rebuilt = pattern.sub(lambda m: m.group(1) + _check_list(values), sql, count=1).replace(
+        f"CREATE TABLE {table}", f"CREATE TABLE {table}_rebuilt", 1
     )
     conn.commit()
     conn.executescript(
         f"""
         BEGIN;
         {rebuilt};
-        INSERT INTO sources_rebuilt SELECT * FROM sources;
-        DROP TABLE sources;
-        ALTER TABLE sources_rebuilt RENAME TO sources;
+        INSERT INTO {table}_rebuilt SELECT * FROM {table};
+        DROP TABLE {table};
+        ALTER TABLE {table}_rebuilt RENAME TO {table};
+        {after}
         COMMIT;
         """
     )
+
+
+def allow_tract_granularity(conn: sqlite3.Connection) -> None:
+    """Rebuild an older `sources` table so geographic_granularity accepts every level (tract, place)."""
+    _rebuild_with_check(conn, "sources", "geographic_granularity", GRANULARITY_LEVELS)
 
 
 def allow_sub_county_coverage(conn: sqlite3.Connection) -> None:
-    """Rebuild an older `source_coverage` table so its level CHECK accepts 'tract' and 'zip'."""
-    sql = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'source_coverage'"
-    ).fetchone()[0]
-    if "'zip'" in sql:
-        return
-    rebuilt = sql.replace("CREATE TABLE source_coverage", "CREATE TABLE source_coverage_rebuilt", 1).replace(
-        "'state', 'county')", "'state', 'county', 'tract', 'zip')"
-    )
-    conn.commit()
-    conn.executescript(
-        f"""
-        BEGIN;
-        {rebuilt};
-        INSERT INTO source_coverage_rebuilt SELECT * FROM source_coverage;
-        DROP TABLE source_coverage;
-        ALTER TABLE source_coverage_rebuilt RENAME TO source_coverage;
-        CREATE INDEX IF NOT EXISTS idx_source_coverage_source_id ON source_coverage(source_id);
-        COMMIT;
-        """
+    """Rebuild an older `source_coverage` table so its level CHECK accepts every level (tract, zip, place)."""
+    _rebuild_with_check(
+        conn,
+        "source_coverage",
+        "level",
+        COVERAGE_LEVELS,
+        after="CREATE INDEX IF NOT EXISTS idx_source_coverage_source_id ON source_coverage(source_id);",
     )
 
 
@@ -249,7 +260,7 @@ def load_student_suitability(doc: dict[str, Any]) -> str:
 def load_coverage(doc: dict[str, Any]) -> list[tuple[str, str]]:
     """Return (level, geoid) rows.
 
-    YAML: coverage: [{level: nation} | {level: state|county|tract, fips: ".."} | {level: zip, zcta: ".."}].
+    YAML: coverage: [{level: nation} | {level: state|county|place|tract, fips: ".."} | {level: zip, zcta: ".."}].
     """
     entries = doc.get("coverage")
     if entries is None:

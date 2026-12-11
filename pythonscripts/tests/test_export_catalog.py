@@ -125,6 +125,28 @@ class ExportCatalogTest(unittest.TestCase):
             ],
         )
 
+    def test_place_coverage_lists_its_name_and_counties(self) -> None:
+        self.add_source(
+            "id: city\ntitle: C\nfilters: {county: true}\ngeographic_granularity: place\n"
+            "coverage:\n  - {level: place, fips: '4725760'}\n"
+        )
+        places = self.dir / "place-county.json"
+        places.write_text(
+            json.dumps({"places": {"4725760": {"name": "Farragut town", "counties": ["47093", "47105"]}}}),
+            encoding="utf-8",
+        )
+        export = export_catalog.build_export(self.db, place_path=places)
+        by_id = {s["id"]: s for s in export["sources"]}
+        self.assertEqual(
+            by_id["city"]["coverage"],
+            [{"level": "place", "geoid": "4725760", "name": "Farragut town", "counties": ["47093", "47105"]}],
+        )
+
+    def test_unknown_place_stops_the_export(self) -> None:
+        self.add_source("id: p\ntitle: P\nfilters: {county: true}\ncoverage:\n  - {level: place, fips: '4740000'}\n")
+        with self.assertRaisesRegex(ValueError, "place 4740000"):
+            export_catalog.build_export(self.db, place_path=self.dir / "missing.json")
+
     def test_county_coverage_has_no_county_list(self) -> None:
         a = export_catalog.build_export(self.db)["sources"][0]
         self.assertNotIn("counties", a["coverage"][0])

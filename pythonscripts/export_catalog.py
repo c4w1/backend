@@ -21,6 +21,10 @@ website can match them to community libraries without a crosswalk of its own:
 a tract's county is the first 5 digits of its GEOID, and a ZCTA's counties come
 from data/reference/zcta-county.json (see build_zcta_county.py). A ZCTA that is
 not in that file stops the export.
+
+Place (city or town) coverage entries carry the place's Census name and its
+counties, from data/reference/place-county.json (see build_place_county.py). A
+place that is not in that file stops the export.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ SCRIPT_DIR =Path(__file__).resolve().parent
 DEFAULT_DB_PATH = SCRIPT_DIR.parent / "database" / "sources.db"
 DEFAULT_OUT_PATH = SCRIPT_DIR.parent / "data" / "exports" / "catalog.json"
 DEFAULT_ZCTA_PATH = SCRIPT_DIR.parent / "data" / "reference" / "zcta-county.json"
+DEFAULT_PLACE_PATH = SCRIPT_DIR.parent / "data" / "reference" / "place-county.json"
 EXPORT_VERSION = 1
 
 
@@ -49,10 +54,30 @@ def load_zcta_counties(path: Path = DEFAULT_ZCTA_PATH) -> dict[str, list[str]]:
     return json.loads(path.read_text(encoding="utf-8"))["zctas"]
 
 
-def coverage_entry(level: str, geoid: str, zcta_counties: dict[str, list[str]]) -> dict[str, Any]:
-    """One exported coverage entry; tract and zip entries carry the counties they lie in."""
+def load_places(path: Path = DEFAULT_PLACE_PATH) -> dict[str, dict[str, Any]]:
+    """{place GEOID: {"name", "counties"}}; empty until build_place_county.py has written the file."""
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))["places"]
+
+
+def coverage_entry(
+    level: str,
+    geoid: str,
+    zcta_counties: dict[str, list[str]],
+    places: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """One exported coverage entry; place, tract and zip entries carry the counties they lie in."""
     entry: dict[str, Any] = {"level": level, "geoid": geoid}
-    if level == "tract":
+    if level == "place":
+        place = (places or {}).get(geoid)
+        if not place:
+            raise ValueError(
+                f"place {geoid} is not in data/reference/place-county.json (run build_place_county.py)"
+            )
+        entry["name"] = place["name"]
+        entry["counties"] = place["counties"]
+    elif level == "tract":
         entry["counties"] = [geoid[:5]]
     elif level == "zip":
         counties = zcta_counties.get(geoid)
@@ -63,7 +88,10 @@ def coverage_entry(level: str, geoid: str, zcta_counties: dict[str, list[str]]) 
 
 
 def _source_record(
-    conn: sqlite3.Connection, row: sqlite3.Row, zcta_counties: dict[str, list[str]]
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    zcta_counties: dict[str, list[str]],
+    places: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     source_id = row["id"]
 
@@ -95,7 +123,7 @@ def _source_record(
         analysis_tags.setdefault(r["tag_set"], {})[r["tag_name"]] = bool(r["value"])
 
     coverage = [
-        coverage_entry(r["level"], r["geoid"], zcta_counties)
+        coverage_entry(r["level"], r["geoid"], zcta_counties, places)
         for r in conn.execute(
             "SELECT level, geoid FROM source_coverage WHERE source_id = ? ORDER BY level, geoid",
             (source_id,),
@@ -147,13 +175,16 @@ def _source_record(
     return {k: v for k, v in record.items() if isinstance(v, bool) or v not in (None, "", [], {})}
 
 
-def build_export(db_path: Path, zcta_path: Path = DEFAULT_ZCTA_PATH) -> dict[str, Any]:
+def build_export(
+    db_path: Path, zcta_path: Path = DEFAULT_ZCTA_PATH, place_path: Path = DEFAULT_PLACE_PATH
+) -> dict[str, Any]:
     zcta_counties = load_zcta_counties(zcta_path)
+    places = load_places(place_path)
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute("SELECT * FROM sources ORDER BY id").fetchall()
-        records = [_source_record(conn, row, zcta_counties) for row in rows]
+        records = [_source_record(conn, row, zcta_counties, places) for row in rows]
     finally:
         conn.close()
 
